@@ -1,0 +1,4 @@
+# tuned for the machine it runs on: native codegen unlocks the best
+# crc32/ahash instruction paths. remove if you need a portable binary.
+[build]
+rustflags = ["-C", "target-cpu=native"]

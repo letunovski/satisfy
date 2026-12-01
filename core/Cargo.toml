@@ -1,0 +1,11 @@
+[package]
+name = "satisfy-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ahash = "0.8"
+crc32fast = "1.4"
+indexmap = "2"
+parking_lot = "0.12"
