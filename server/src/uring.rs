@@ -353,6 +353,9 @@ pub fn worker(
         for c in conns.values_mut() {
             if c.core.repl_rx.is_some() {
                 drain_replica(&mut c.core);
+                if c.core.hard_close {
+                    c.dying = true;
+                }
             }
         }
         // Reap dying conns only once no armed SQE can still touch their
@@ -377,6 +380,7 @@ pub fn worker(
             if let Some(c) = conns.remove(&id) {
                 crate::pubsub_purge(widx, id as usize, &c.core.subs);
                 crate::waiter_purge(widx, id as usize);
+                crate::repl_conn_purge(widx, id as usize);
                 crate::client_unregister(widx, id as usize);
                 drop(unsafe { TcpStream::from_raw_fd(c.fd) });
             }

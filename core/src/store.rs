@@ -633,8 +633,8 @@ impl Engine {
             s.wal_dirty.store(true, Ordering::Relaxed);
         }
         apply(&mut g, op, meta, k, v);
-        drop(g);
         self.broadcast(rec);
+        drop(g);
     }
 
     pub fn note_replica_ack(&self, applied: u64) {
@@ -732,10 +732,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_PUT, expire_at, key, &vb);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(vb.into())
     }
 
@@ -772,6 +772,21 @@ impl Engine {
     pub fn dump_shard(&self, i: usize) -> io::Result<Vec<u8>> {
         let g = self.shards[i].inner.read();
         Ok(dump_map(&g.map))
+    }
+
+    /// dump plus the replication stream offset observed inside the same
+    /// read window. emission happens under the shard write lock, so any
+    /// record for this shard with ring offset below the watermark is
+    /// guaranteed reflected in the dump — anything at or above is not.
+    pub fn dump_shard_sync(&self, i: usize) -> io::Result<(Vec<u8>, u64)> {
+        let g = self.shards[i].inner.read();
+        let body = dump_map(&g.map);
+        let wm = self.repl_offset.load(Ordering::Relaxed);
+        Ok((body, wm))
+    }
+
+    pub fn shard_index(&self, key: &[u8]) -> usize {
+        self.shard_idx(key)
     }
 
     pub fn load_shard(&self, i: usize, bytes: &[u8]) -> io::Result<()> {
@@ -820,12 +835,15 @@ impl Engine {
                 .min_by_key(|(_, e)| e.accessed_at.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone());
             let Some(victim) = victim else { break };
+            // evictions must reach replicas or they never expire memory-wise
+            let r = Wal::encode(Op::Del(&victim));
             if let Some(w) = &mut g.wal {
-                let _ = w.append(Op::Del(&victim));
+                let _ = w.append_encoded(&r);
             }
             if let Some(e) = g.del_e(&victim) {
                 g.mem_used -= (victim.len() + val_mem(&e.val) + ENTRY_OVERHEAD) as u64;
             }
+            self.broadcast(&r);
         }
     }
 
@@ -901,10 +919,10 @@ impl Engine {
         if let Some(e) = old {
             g.mem_used -= (key.len() + val_mem(&e.val) + ENTRY_OVERHEAD) as u64;
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -1004,10 +1022,10 @@ impl Engine {
             _ => unreachable!(),
         };
         g.mem_used -= (key.len() + vlen + ENTRY_OVERHEAD) as u64;
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Some(out))
     }
 
@@ -1052,10 +1070,10 @@ impl Engine {
                 if let Some(e) = g.map.get_mut(key) {
                     e.expire_at = at;
                 }
-                drop(g);
                 if let Some(r) = rec {
                     self.broadcast(&r);
                 }
+                drop(g);
                 Ok(Some(out))
             }
         }
@@ -1088,10 +1106,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_PUT, expire_at, key, &v);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(n)
     }
 
@@ -1170,10 +1188,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_PUT, expire_at, key, &v);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(n)
     }
 
@@ -1244,6 +1262,9 @@ impl Engine {
                 apply_rec(&mut gd, r);
             }
             sd.wal_dirty.store(true, Ordering::Relaxed);
+            for r in &recs[..recs.len() - 1] {
+                self.broadcast(r);
+            }
         }
         {
             let mut gs = ss.inner.write();
@@ -1252,21 +1273,21 @@ impl Engine {
             }
             apply_rec(&mut gs, &recs[recs.len() - 1]);
             ss.wal_dirty.store(true, Ordering::Relaxed);
-        }
-        for r in &recs {
-            self.broadcast(r);
+            self.broadcast(&recs[recs.len() - 1]);
         }
         Ok(true)
     }
 
     pub fn flush_all(&self) -> io::Result<()> {
         let rec = Wal::encode(Op::Coll(OP_FLUSH, b"", &[]));
-        for s in &self.shards {
-            let mut g = s.inner.write();
+        // every shard locked at once, ascending order: no write can slip
+        // into a half-flushed state, so the single FLUSH record is a clean cut
+        let mut guards: Vec<_> = self.shards.iter().map(|s| s.inner.write()).collect();
+        for (s, g) in self.shards.iter().zip(guards.iter_mut()) {
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&rec)?;
-                s.wal_dirty.store(true, Ordering::Relaxed);
             }
+            s.wal_dirty.store(true, Ordering::Relaxed);
             g.clear_e();
         }
         self.broadcast(&rec);
@@ -1294,10 +1315,10 @@ impl Engine {
         }
         g.del_e(key);
         g.mem_used -= (key.len() + vlen + ENTRY_OVERHEAD) as u64;
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(!expired)
     }
 
@@ -1322,10 +1343,10 @@ impl Engine {
         if let Some(e) = g.map.get_mut(key) {
             e.expire_at = expire_at;
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -1363,10 +1384,10 @@ impl Engine {
         if let Some(e) = g.map.get_mut(key) {
             e.expire_at = 0;
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -1415,10 +1436,10 @@ impl Engine {
             None
         };
         let r = apply(&mut g, opb, meta, key, payload);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(r)
     }
 
@@ -1547,10 +1568,10 @@ impl Engine {
         if !popped.is_empty() {
             bump_ver(vers, key);
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(popped)
     }
 
@@ -1610,10 +1631,10 @@ impl Engine {
                 }
             }
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -2203,10 +2224,10 @@ impl Engine {
         };
         self.evict_if_needed(s, &mut g, key.len() + field.len() + val.len() + ENTRY_OVERHEAD);
         apply(&mut g, OP_HSET, 0, key, &pack_pairs(&[(field, val)]));
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -2267,10 +2288,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_HSET, 0, key, &payload);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(nb.into())
     }
 
@@ -2319,10 +2340,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_SREM, 0, key, &payload);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(picked)
     }
 
@@ -2488,10 +2509,10 @@ impl Engine {
             apply_rec(&mut g, r);
         }
         s.wal_dirty.store(true, Ordering::Relaxed);
-        drop(g);
         for r in &recs {
             self.broadcast(r);
         }
+        drop(g);
         Ok(members.len())
     }
 
@@ -2581,10 +2602,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_ZADD, 0, key, &payload);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         let inc = incr.then(|| finals.first().map(|f| f.0)).flatten();
         Ok(Some((added, modified, inc)))
     }
@@ -2874,10 +2895,10 @@ impl Engine {
             apply_rec(&mut g, r);
         }
         s.wal_dirty.store(true, Ordering::Relaxed);
-        drop(g);
         for r in &recs {
             self.broadcast(r);
         }
+        drop(g);
         Ok(members.len())
     }
 
@@ -2908,10 +2929,10 @@ impl Engine {
             apply_rec(&mut g, r);
         }
         s.wal_dirty.store(true, Ordering::Relaxed);
-        drop(g);
         for r in &recs {
             self.broadcast(r);
         }
+        drop(g);
         Ok(items.len())
     }
 
@@ -2998,10 +3019,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_PUT, expire_at, key, &v);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(old)
     }
 
@@ -3135,10 +3156,10 @@ impl Engine {
                 None
             };
             apply(&mut g, OP_PUT, expire_at, key, &v);
-            drop(g);
             if let Some(r) = rec {
                 self.broadcast(&r);
             }
+            drop(g);
         }
         Ok(out)
     }
@@ -3329,13 +3350,13 @@ impl Engine {
         } else {
             None
         };
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
         if let Some(r) = rec2 {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Ok(mid))
     }
 
@@ -3433,10 +3454,10 @@ impl Engine {
             None
         };
         let n = apply(&mut g, OP_XGROUP, 0, key, payload);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(n)
     }
 
@@ -3501,10 +3522,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_XGROUP, 0, key, &p);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Ok(()))
     }
 
@@ -3618,10 +3639,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_XGROUP, 0, key, &p);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Ok(entries))
     }
 
@@ -3747,10 +3768,10 @@ impl Engine {
                 }
             }
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Ok(entries))
     }
 
@@ -3819,10 +3840,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_RESTORE, 0, key, &p);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(Ok(true))
     }
 
@@ -3865,10 +3886,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_RESTORE, 0, dst, &p);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -3982,10 +4003,10 @@ impl Engine {
         if let Some(e) = g.map.get_mut(key) {
             e.expire_at = expire_at;
         }
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -4015,10 +4036,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_XSETID, 0, key, &p);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 
@@ -4058,10 +4079,10 @@ impl Engine {
             None
         };
         apply(&mut g, OP_PUT, expire_at, key, &b);
-        drop(g);
         if let Some(r) = rec {
             self.broadcast(&r);
         }
+        drop(g);
         Ok(true)
     }
 

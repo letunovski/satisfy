@@ -341,6 +341,8 @@ struct ConnCore {
     subs: Vec<(Vec<u8>, bool)>,
     proto: u8,
     close_after_flush: bool,
+    /// drop the conn without flushing — slow replication sinks
+    hard_close: bool,
     /// bookkeeping handle — avoids a global map lock per command
     client: Option<std::sync::Arc<ClientInfo>>,
     /// PSYNC args stashed for start_sync; (0, 0) = force full sync
@@ -364,6 +366,7 @@ impl ConnCore {
             subs: Vec::new(),
             proto: 2,
             close_after_flush: false,
+            hard_close: false,
             client: None,
             psync: (0, 0),
         }
@@ -414,6 +417,7 @@ pub struct Waiter {
 }
 
 pub enum WaitKind {
+    ReplAck { target: u64, numreplicas: usize },
     ListPop { keys: Vec<Vec<u8>>, left: bool },
     LMPop { keys: Vec<Vec<u8>>, left: bool, count: usize },
     LMove { src: Vec<u8>, dst: Vec<u8>, ls: bool, ld: bool },
@@ -426,6 +430,33 @@ pub enum WaitKind {
         count: usize,
         noack: bool,
     },
+}
+
+/// acked stream offset per replication conn, keyed (worker, token);
+/// inserted when a conn turns into a replica stream, dropped on close
+static REPL_ACKS: std::sync::OnceLock<
+    std::sync::Mutex<ahash::AHashMap<(usize, usize), u64>>,
+> = std::sync::OnceLock::new();
+
+fn repl_acks() -> &'static std::sync::Mutex<ahash::AHashMap<(usize, usize), u64>> {
+    REPL_ACKS.get_or_init(|| std::sync::Mutex::new(ahash::AHashMap::new()))
+}
+
+/// parked WAITs — unkeyed, woken by every incoming REPLACK
+static REPL_WAITERS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Arc<Waiter>>>> =
+    std::sync::OnceLock::new();
+
+fn repl_waiters() -> &'static std::sync::Mutex<Vec<std::sync::Arc<Waiter>>> {
+    REPL_WAITERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// conn died: forget its acked offset and any WAITs it was parked on
+pub fn repl_conn_purge(w: usize, token: usize) {
+    repl_acks().lock().unwrap().remove(&(w, token));
+    repl_waiters()
+        .lock()
+        .unwrap()
+        .retain(|x| !(x.w == w && x.token == token));
 }
 
 static WAITERS: std::sync::OnceLock<
@@ -495,11 +526,25 @@ fn wake_waiters(key: &[u8]) {
 /// re-evaluate a parked read. true = answered, false = still empty
 /// (stays parked unless the deadline passed).
 pub fn eval_waiter(e: &Arc<Engine>, wt: &Waiter, out: &mut Vec<u8>) -> bool {
+    if let WaitKind::ReplAck { target, numreplicas } = &wt.kind {
+        let n = repl_acks()
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| **a >= *target)
+            .count();
+        if n >= *numreplicas || satisfy_core::now_ms() >= wt.deadline_ms {
+            out.extend_from_slice(format!(":{n}\r\n").as_bytes());
+            return true;
+        }
+        return false;
+    }
     if satisfy_core::now_ms() >= wt.deadline_ms {
         out.extend_from_slice(wt.timeout_reply);
         return true;
     }
     match &wt.kind {
+        WaitKind::ReplAck { .. } => unreachable!("handled above"),
         WaitKind::ListPop { keys, left } => {
             for k in keys {
                 match e.lpop(k, 1, *left) {
@@ -637,6 +682,13 @@ pub fn eval_waiter(e: &Arc<Engine>, wt: &Waiter, out: &mut Vec<u8>) -> bool {
 }
 
 pub fn unregister_waiter(wt: &Waiter) {
+    if let WaitKind::ReplAck { .. } = &wt.kind {
+        repl_waiters()
+            .lock()
+            .unwrap()
+            .retain(|x| !(x.w == wt.w && x.token == wt.token));
+        return;
+    }
     if WAITER_N.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -647,6 +699,7 @@ pub fn unregister_waiter(wt: &Waiter) {
         WaitKind::LMove { src, .. } => vec![src.clone()],
         WaitKind::XRead { specs, .. } => specs.iter().map(|(k, _)| k.clone()).collect(),
         WaitKind::XReadGroup { keys, .. } => keys.clone(),
+        WaitKind::ReplAck { .. } => Vec::new(),
     };
     let mut m = waiter_map().lock().unwrap();
     for k in keys {
@@ -661,6 +714,10 @@ pub fn unregister_waiter(wt: &Waiter) {
 }
 
 pub fn repark_waiter(wt: std::sync::Arc<Waiter>) {
+    if let WaitKind::ReplAck { .. } = &wt.kind {
+        repl_waiters().lock().unwrap().push(wt);
+        return;
+    }
     let keys: Vec<Vec<u8>> = match &wt.kind {
         WaitKind::ListPop { keys, .. } => keys.clone(),
         WaitKind::LMPop { keys, .. } => keys.clone(),
@@ -668,6 +725,7 @@ pub fn repark_waiter(wt: std::sync::Arc<Waiter>) {
         WaitKind::LMove { src, .. } => vec![src.clone()],
         WaitKind::XRead { specs, .. } => specs.iter().map(|(k, _)| k.clone()).collect(),
         WaitKind::XReadGroup { keys, .. } => keys.clone(),
+        WaitKind::ReplAck { .. } => Vec::new(),
     };
     register_waiter(&keys.iter().map(|k| &k[..]).collect::<Vec<_>>(), wt);
 }
@@ -676,11 +734,29 @@ pub fn sweep_waiters(
     widx: usize,
     mbx: &std::sync::Arc<std::sync::Mutex<Vec<(usize, MailMsg)>>>,
 ) {
-    if WAITER_N.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     let now = satisfy_core::now_ms();
     let mut expired: Vec<std::sync::Arc<Waiter>> = Vec::new();
+    {
+        let mut rw = repl_waiters().lock().unwrap();
+        let mut i = 0;
+        while i < rw.len() {
+            if rw[i].w == widx && rw[i].deadline_ms <= now {
+                expired.push(rw.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if WAITER_N.load(Ordering::Relaxed) == 0 {
+        if expired.is_empty() {
+            return;
+        }
+        let mut q = mbx.lock().unwrap();
+        for wt in expired {
+            q.push((wt.token, MailMsg::Retry(wt)));
+        }
+        return;
+    }
     {
         let mut m = waiter_map().lock().unwrap();
         let before = m.len();
@@ -699,7 +775,7 @@ pub fn sweep_waiters(
     }
     let mut q = mbx.lock().unwrap();
     for wt in expired {
-        q.push((wt.token, MailMsg::Bytes(wt.timeout_reply.to_vec())));
+        q.push((wt.token, MailMsg::Retry(wt)));
     }
 }
 
@@ -1148,6 +1224,7 @@ fn worker(
                 if let Some(mut c) = conns.remove(&token) {
                     pubsub_purge(widx, token.0, &c.core.subs);
                     waiter_purge(widx, token.0);
+                    repl_conn_purge(widx, token.0);
                     unwatch(&mut c.core.watched, &mut c.core.watching, &engine);
                     client_unregister(widx, token.0);
                     poll.registry().deregister(&mut c.stream).ok();
@@ -1170,12 +1247,17 @@ fn worker(
                 }
             }
         }
+        let mut repl_dead = Vec::new();
         for (token, c) in conns.iter_mut() {
-            if c.core.repl_rx.is_none() {
+            if c.core.repl_rx.is_none() && !c.core.hard_close {
                 continue;
             }
             drain_replica(&mut c.core);
             conn_flush(c);
+            if c.core.hard_close {
+                repl_dead.push(*token);
+                continue;
+            }
             let want = !c.core.out.is_empty();
             if want != c.write_interest {
                 c.write_interest = want;
@@ -1186,8 +1268,23 @@ fn worker(
                 poll.registry().reregister(&mut c.stream, *token, i).ok();
             }
         }
+        for token in repl_dead {
+            if let Some(mut c) = conns.remove(&token) {
+                pubsub_purge(widx, token.0, &c.core.subs);
+                waiter_purge(widx, token.0);
+                repl_conn_purge(widx, token.0);
+                unwatch(&mut c.core.watched, &mut c.core.watching, &engine);
+                client_unregister(widx, token.0);
+                poll.registry().deregister(&mut c.stream).ok();
+            }
+        }
     }
 }
+
+/// a replication conn that stops reading would otherwise buffer the whole
+/// write stream forever; past the cap it gets dropped — the replica's
+/// next connect partial-resyncs from the backlog anyway
+const REPL_OUT_CAP: usize = 8 << 20;
 
 fn drain_replica(c: &mut ConnCore) {
     if let Some(rx) = &c.repl_rx {
@@ -1195,24 +1292,41 @@ fn drain_replica(c: &mut ConnCore) {
             bulk(&mut c.out, &rec);
         }
     }
+    if c.repl_rx.is_some() && c.out.len() - c.out_pos > REPL_OUT_CAP {
+        c.repl_rx = None;
+        c.hard_close = true;
+    }
 }
 
 /// registering the receiver BEFORE dumping means mid-sync records are
 /// queued and replayed after — nothing is missed.
-fn start_sync(c: &mut ConnCore, engine: &Engine) {
+fn start_sync(c: &mut ConnCore, engine: &Engine, widx: usize, token: usize) {
+    repl_acks().lock().unwrap().insert((widx, token), 0);
     match engine.replica_sync(c.psync.0, c.psync.1) {
         ReplSync::Full { rx, replid, offset } => {
-            c.out.extend_from_slice(
-                format!("+FULLSYNC {} {} {}\r\n", engine.num_shards(), replid, offset).as_bytes(),
-            );
-            for i in 0..engine.num_shards() {
-                match engine.dump_shard(i) {
-                    Ok(body) => bulk(&mut c.out, &body),
+            // per-shard watermarks: records below the shard's watermark are
+            // inside the dump already — the replica must skip them in the
+            // stream or non-idempotent ops apply twice
+            let nshards = engine.num_shards();
+            let mut dumps = Vec::with_capacity(nshards);
+            let mut wms = String::new();
+            for i in 0..nshards {
+                match engine.dump_shard_sync(i) {
+                    Ok((body, wm)) => {
+                        dumps.push(body);
+                        wms.push_str(&format!(" {wm}"));
+                    }
                     Err(_) => {
                         err(&mut c.out, "sync failed");
                         return;
                     }
                 }
+            }
+            c.out.extend_from_slice(
+                format!("+FULLSYNC {nshards} {replid} {offset}{wms}\r\n").as_bytes(),
+            );
+            for body in &dumps {
+                bulk(&mut c.out, body);
             }
             while let Ok(rec) = rx.try_recv() {
                 bulk(&mut c.out, &rec);
@@ -1252,7 +1366,7 @@ fn conn_read(c: &mut Conn, engine: &Arc<Engine>, widx: usize, token: usize) -> b
                     process_core(&mut c.core, engine, widx, token)
                 };
                 if want_sync {
-                    start_sync(&mut c.core, engine);
+                    start_sync(&mut c.core, engine, widx, token);
                 }
                 if dead {
                     return true;
@@ -5498,21 +5612,32 @@ fn exec(
             if args.len() < 3 {
                 return err(out, "wrong number of arguments");
             }
-            let _numreplicas = atoi(args[1]).unwrap_or(0);
+            let numreplicas = atoi(args[1]).unwrap_or(0).max(0) as usize;
             let ms = atoi(args[2]).unwrap_or(0) as u64;
             let target = e.repl_offset.load(Ordering::Relaxed);
-            let deadline = now_ms() + ms;
-            loop {
-                if e.replica_acked.load(Ordering::Relaxed) >= target {
-                    int(out, 1);
-                    return;
-                }
-                if now_ms() >= deadline {
-                    int(out, 0);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(1));
+            let have = repl_acks()
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|a| **a >= target)
+                .count();
+            if have >= numreplicas {
+                int(out, have as i64);
+                return;
             }
+            // park: woken by incoming REPLACKs, deadline-reaped by the sweep
+            let deadline_ms = if ms == 0 {
+                u64::MAX
+            } else {
+                now_ms() + ms
+            };
+            repl_waiters().lock().unwrap().push(Arc::new(Waiter {
+                w: widx,
+                token,
+                deadline_ms,
+                timeout_reply: b":0\r\n",
+                kind: WaitKind::ReplAck { target, numreplicas },
+            }));
         }
         b"REPLACK" => {
             if args.len() < 2 {
@@ -5520,6 +5645,28 @@ fn exec(
             }
             let n = atoi(args[1]).unwrap_or(0) as u64;
             e.note_replica_ack(n);
+            // only conns that actually became replication streams count —
+            // a random client can't fabricate WAIT-satisfying acks
+            if let Some(a) = repl_acks().lock().unwrap().get_mut(&(widx, token)) {
+                *a = (*a).max(n);
+            }
+            // wake every parked WAIT; they re-eval and re-park if unsatisfied
+            let ws: Vec<std::sync::Arc<Waiter>> =
+                std::mem::take(&mut *repl_waiters().lock().unwrap());
+            if !ws.is_empty() {
+                if let Some(mbx) = MAILBOXES.get() {
+                    let wakes = PUB_WAKES.get();
+                    for wt in ws {
+                        let w = wt.w;
+                        mbx[w].lock().unwrap().push((wt.token, MailMsg::Retry(wt)));
+                        if let Some(wakes) = wakes {
+                            if let Some(wk) = wakes.get(w) {
+                                wk.wake();
+                            }
+                        }
+                    }
+                }
+            }
         }
         b"VERIFY" => match e.verify_wals() {
             Ok((n, good, total, bad)) => {
@@ -5602,7 +5749,7 @@ fn replica_loop(host: String, port: String, engine: Arc<Engine>, gen: u64) {
         let addr = format!("{host}:{port}");
         match TcpStream::connect(&addr) {
             Ok(mut s) => {
-                if let Err(e) = replica_session(&mut s, &engine, &addr) {
+                if let Err(e) = replica_session(&mut s, &engine, &addr, gen) {
                     eprintln!("replica: session ended: {e}");
                 }
             }
@@ -5617,7 +5764,12 @@ fn replica_loop(host: String, port: String, engine: Arc<Engine>, gen: u64) {
     }
 }
 
-fn replica_session(s: &mut TcpStream, engine: &Arc<Engine>, addr: &str) -> std::io::Result<()> {
+fn replica_session(
+    s: &mut TcpStream,
+    engine: &Arc<Engine>,
+    addr: &str,
+    gen: u64,
+) -> std::io::Result<()> {
     s.set_nodelay(true).ok();
     let rid = REPL_ID.load(Ordering::Relaxed);
     let roff = REPL_OFF.load(Ordering::Relaxed);
@@ -5627,12 +5779,19 @@ fn replica_session(s: &mut TcpStream, engine: &Arc<Engine>, addr: &str) -> std::
     let mut buf = Vec::with_capacity(1 << 20);
     let line = read_line(s, &mut buf)?;
     let mut applied: u64;
+    // per-shard stream watermarks from a fullsync: stream records below
+    // their shard's watermark are already inside the loaded snapshot —
+    // replaying them would double-apply non-idempotent ops (pops, pushes)
+    let mut watermarks: Vec<u64> = Vec::new();
     if let Some(rest) = line.strip_prefix("+FULLSYNC ") {
         let mut it = rest.split_whitespace();
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sync reply");
         let nshards: usize = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
         let replid: u64 = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
         let off: u64 = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        for _ in 0..nshards {
+            watermarks.push(it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?);
+        }
         for i in 0..nshards {
             let body = read_bulk(s, &mut buf)?;
             engine.load_shard(i, &body)?;
@@ -5647,24 +5806,27 @@ fn replica_session(s: &mut TcpStream, engine: &Arc<Engine>, addr: &str) -> std::
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sync reply"));
     }
     REPL_OFF.store(applied, Ordering::Relaxed);
-    let gen = REPL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let sgen = REPL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let ee = Arc::clone(engine);
         let addr = addr.to_string();
-        std::thread::spawn(move || digest_watchdog(&addr, ee, gen));
+        std::thread::spawn(move || digest_watchdog(&addr, ee, sgen));
     }
     // 100ms read timeout doubles as the ack tick: REPLACK rides the
     // replication conn itself, no side connections
     s.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut acked = applied;
     loop {
-        if REPLICA_STOP.load(Ordering::Relaxed) {
+        if REPLICA_STOP.load(Ordering::Relaxed) || REPL_CMD_GEN.load(Ordering::Relaxed) != gen {
             return Ok(());
         }
         match read_bulk_tmo(s, &mut buf)? {
             Some(rec) => {
+                let rec_off = applied;
                 applied += rec.len() as u64;
-                engine.apply_record(&rec);
+                if !watermark_skip(&rec, &watermarks, engine, rec_off) {
+                    engine.apply_record(&rec);
+                }
                 REPL_OFF.store(applied, Ordering::Relaxed);
                 if applied - acked >= 1 << 16 {
                     let body = applied.to_string();
@@ -5689,10 +5851,40 @@ fn replica_session(s: &mut TcpStream, engine: &Arc<Engine>, addr: &str) -> std::
     }
 }
 
+/// true when a stream record is already reflected in the loaded
+/// snapshot: its offset sits below the watermark of the shard its key
+/// belongs to. empty-key records (flush) use the strictest shard cut.
+/// self-disabling: live records sit above every watermark by construction
+fn watermark_skip(rec: &[u8], wm: &[u64], engine: &Arc<Engine>, rec_off: u64) -> bool {
+    if wm.is_empty() || rec.len() < 21 {
+        return false;
+    }
+    let klen = u32::from_le_bytes(rec[13..17].try_into().unwrap()) as usize;
+    if rec.len() < 21 + klen {
+        return false;
+    }
+    let cut = if klen == 0 {
+        wm.iter().min().copied().unwrap_or(0)
+    } else {
+        wm.get(engine.shard_index(&rec[21..21 + klen]))
+            .copied()
+            .unwrap_or(0)
+    };
+    rec_off < cut
+}
+
 /// timeout-tolerant read_bulk: Ok(None) on a read timeout, buffered
 /// partial frames survive in buf for the next call
 fn read_bulk_tmo(s: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<Option<Vec<u8>>> {
     loop {
+        if !buf.is_empty() && buf[0] != b'$' {
+            // stream desync (e.g. an error frame mid-stream) — die and
+            // reconnect rather than spin on bytes we can never parse
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "replication stream desync",
+            ));
+        }
         if buf.len() >= 4 && buf[0] == b'$' {
             if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
                 let len: usize = String::from_utf8_lossy(&buf[1..nl - 1])
