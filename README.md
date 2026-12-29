@@ -16,8 +16,9 @@ any redis client works. ~230 commands: strings, hashes, lists, sets,
 zsets, streams with consumer groups, geo, hyperloglog, bit ops, lua
 (EVAL/SCRIPT, redis.call re-enters the whole command surface, runaway
 scripts get killed), blocking pops, WATCH/MULTI/EXEC, pub/sub,
-resp2 + resp3. replication: REPLICAOF, fullsync + live wal stream,
-WAIT barrier, digest-based divergence detection.
+resp2 + resp3. replication: REPLICAOF, psync with an 8mb ring
+backlog (short disconnects catch up from the ring, long ones fall
+back to fullsync), WAIT barrier, digest-based divergence detection.
 
 ## forensics
 

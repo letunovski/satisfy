@@ -255,6 +255,8 @@ pub struct Config {
     /// 0 = unbounded
     pub maxmemory: u64,
     pub evict_samples: usize,
+    /// replication backlog budget in bytes
+    pub repl_backlog: usize,
 }
 
 impl Default for Config {
@@ -264,6 +266,7 @@ impl Default for Config {
             sync: SyncMode::Group,
             maxmemory: 0,
             evict_samples: 5,
+            repl_backlog: 1 << 23,
         }
     }
 }
@@ -371,12 +374,42 @@ pub struct Engine {
     dir: Option<std::path::PathBuf>,
     storage: Arc<dyn Storage>,
     boot: BootReport,
-    repl_txs: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Vec<u8>>>>,
-    has_replicas: std::sync::atomic::AtomicBool,
-    pub ops_broadcast: std::sync::atomic::AtomicU64,
+    repl: std::sync::Mutex<ReplState>,
+    replid: u64,
+    repl_active: std::sync::atomic::AtomicBool,
+    repl_backlog: usize,
+    pub repl_offset: std::sync::atomic::AtomicU64,
     pub replica_acked: std::sync::atomic::AtomicU64,
+    pub repl_fullsyncs: std::sync::atomic::AtomicU64,
+    pub repl_partials: std::sync::atomic::AtomicU64,
     pub started_ms: u64,
     pub last_save_ms: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct ReplState {
+    txs: Vec<std::sync::mpsc::Sender<Vec<u8>>>,
+    /// recent stream records: (offset of first byte, record). contiguous —
+    /// every append happens under the repl lock, so no holes are possible
+    ring: std::collections::VecDeque<(u64, Box<[u8]>)>,
+    ring_bytes: usize,
+    /// stream offset of the next record emitted
+    next: u64,
+}
+
+pub enum ReplSync {
+    /// need a full sync; receiver already registered, offset = stream
+    /// position of the first record it will deliver
+    Full {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        replid: u64,
+        offset: u64,
+    },
+    /// backlog covers the requested offset: replay these, then live
+    Partial {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        catchup: Vec<Box<[u8]>>,
+    },
 }
 
 impl Engine {
@@ -453,10 +486,14 @@ impl Engine {
                 wal_lost_bytes,
                 lost_keys,
             },
-            repl_txs: std::sync::Mutex::new(Vec::new()),
-            has_replicas: std::sync::atomic::AtomicBool::new(false),
-            ops_broadcast: std::sync::atomic::AtomicU64::new(0),
+            repl: std::sync::Mutex::new(ReplState::default()),
+            replid: real_now_ms() ^ (std::process::id() as u64) << 32,
+            repl_active: std::sync::atomic::AtomicBool::new(false),
+            repl_backlog: cfg.repl_backlog,
+            repl_offset: std::sync::atomic::AtomicU64::new(0),
             replica_acked: std::sync::atomic::AtomicU64::new(0),
+            repl_fullsyncs: std::sync::atomic::AtomicU64::new(0),
+            repl_partials: std::sync::atomic::AtomicU64::new(0),
             started_ms: real_now_ms(),
             last_save_ms: std::sync::atomic::AtomicU64::new(real_now_ms()),
         };
@@ -502,28 +539,77 @@ impl Engine {
         self.shards.len()
     }
 
-    pub fn add_replica(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.repl_txs.lock().unwrap().push(tx);
-        self.has_replicas
+    /// subscribe a replica to the stream. replid+offset come from the
+    /// replica's previous session against this primary; replid mismatch or
+    /// an offset the backlog no longer covers means full sync. receiver
+    /// registration and the catch-up read happen in the same critical
+    /// section, so live records continue exactly where the backlog ends.
+    pub fn replica_sync(&self, replid: u64, offset: u64) -> ReplSync {
+        self.repl_active
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        rx
+        let mut st = self.repl.lock().unwrap();
+        let catchup: Option<Vec<Box<[u8]>>> = if replid == self.replid && offset <= st.next {
+            if offset == st.next {
+                Some(Vec::new())
+            } else {
+                let mut recs = Vec::new();
+                let mut aligned = false;
+                for (off, rec) in &st.ring {
+                    if *off == offset {
+                        aligned = true;
+                    }
+                    if aligned {
+                        recs.push(rec.clone());
+                    }
+                }
+                // contiguous only when a record starts at exactly the requested offset
+                if aligned && recs.first().is_some() { Some(recs) } else { None }
+            }
+        } else {
+            None
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        match catchup {
+            Some(recs) => {
+                st.txs.push(tx);
+                self.repl_partials
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ReplSync::Partial { rx, catchup: recs }
+            }
+            None => {
+                let at = st.next;
+                st.txs.push(tx);
+                self.repl_fullsyncs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ReplSync::Full {
+                    rx,
+                    replid: self.replid,
+                    offset: at,
+                }
+            }
+        }
+    }
+
+    pub fn repl_backlog_bytes(&self) -> usize {
+        self.repl.lock().unwrap().ring_bytes
     }
 
     fn broadcast(&self, rec: &[u8]) {
-        if !self.has_replicas.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.repl_active.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let mut txs = self.repl_txs.lock().unwrap();
-        if !txs.is_empty() {
-            self.ops_broadcast
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut st = self.repl.lock().unwrap();
+        let at = st.next;
+        st.ring.push_back((at, rec.into()));
+        st.ring_bytes += rec.len();
+        st.next += rec.len() as u64;
+        self.repl_offset
+            .store(st.next, std::sync::atomic::Ordering::Relaxed);
+        while st.ring_bytes > self.repl_backlog && st.ring.len() > 1 {
+            let (_, r) = st.ring.pop_front().unwrap();
+            st.ring_bytes -= r.len();
         }
-        txs.retain(|tx| tx.send(rec.to_vec()).is_ok());
-        if txs.is_empty() {
-            self.has_replicas
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        st.txs.retain(|tx| tx.send(rec.to_vec()).is_ok());
     }
 
     /// apply one replicated record; re-broadcasts so replicas can chain.
@@ -547,8 +633,6 @@ impl Engine {
             s.wal_dirty.store(true, Ordering::Relaxed);
         }
         apply(&mut g, op, meta, k, v);
-        self.ops_broadcast
-            .fetch_add(1, Ordering::Relaxed);
         drop(g);
         self.broadcast(rec);
     }
@@ -637,7 +721,7 @@ impl Engine {
                 .into_bytes()
         };
         self.evict_if_needed(s, &mut g, key.len() + vb.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, &vb, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -794,7 +878,7 @@ impl Engine {
             }
         }
         self.evict_if_needed(s, &mut g, key.len() + val.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, val, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -904,7 +988,7 @@ impl Engine {
         let Val::Str(_) = &e.val else {
             return Err(wrongtype());
         };
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Del(key));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -954,7 +1038,7 @@ impl Engine {
                     return Err(wrongtype());
                 };
                 let out: Box<[u8]> = b.as_slice().into();
-                let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+                let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
                     let r = Wal::encode(Op::Expire(key, at));
                     if let Some(w) = &mut g.wal {
                         w.append_encoded(&r)?;
@@ -993,7 +1077,7 @@ impl Engine {
         v.extend_from_slice(suffix);
         let n = v.len();
         self.evict_if_needed(s, &mut g, key.len() + n + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, &v, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -1075,7 +1159,7 @@ impl Engine {
         v[off..end].copy_from_slice(val);
         let n = v.len();
         self.evict_if_needed(s, &mut g, key.len() + n + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, &v, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -1199,7 +1283,7 @@ impl Engine {
         };
         let mut rec = None;
         if !expired {
-            if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+            if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
                 let r = Wal::encode(Op::Del(key));
                 if let Some(w) = &mut g.wal {
                     w.append_encoded(&r)?;
@@ -1224,7 +1308,7 @@ impl Engine {
             Some(e) if !(e.expire_at != 0 && e.expire_at <= now_ms()) => {}
             _ => return Ok(false),
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Expire(key, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -1265,7 +1349,7 @@ impl Engine {
             Some(e) if e.expire_at != 0 => {}
             _ => return Ok(false),
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Expire(key, 0));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -1316,7 +1400,7 @@ impl Engine {
             return Ok(0);
         }
         self.evict_if_needed(s, &mut g, key.len() + payload.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(if meta != 0 {
                 Op::CollMeta(opb, key, meta)
             } else {
@@ -1443,7 +1527,7 @@ impl Engine {
             None => return Ok(Vec::new()),
         }
         let opb = if left { OP_LPOP } else { OP_RPOP };
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::CollMeta(opb, key, count as u64));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -1498,7 +1582,7 @@ impl Engine {
         if i < 0 || i >= n {
             return Ok(false);
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let mut p = Vec::with_capacity(8 + val.len());
             p.extend_from_slice(&i.to_le_bytes());
             p.extend_from_slice(val);
@@ -2107,7 +2191,7 @@ impl Engine {
             },
             None => {}
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_HSET, key, &pack_pairs(&[(field, val)])));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -2172,7 +2256,7 @@ impl Engine {
                 .into_bytes()
         };
         let payload = pack_pairs(&[(field, &nb)]);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_HSET, key, &payload));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -2224,7 +2308,7 @@ impl Engine {
         }
         let refs: Vec<&[u8]> = picked.iter().map(|b| &**b).collect();
         let payload = pack_items(&refs);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_SREM, key, &payload));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -2486,7 +2570,7 @@ impl Engine {
         let prefs: Vec<(f64, &[u8])> = finals.iter().map(|(s, m)| (*s, &m[..])).collect();
         let payload = pack_zpairs(&prefs);
         self.evict_if_needed(s, &mut g, key.len() + payload.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_ZADD, key, &payload));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -2903,7 +2987,7 @@ impl Engine {
             v[byte] &= !(1 << (7 - (off % 8) as u8));
         }
         self.evict_if_needed(s, &mut g, key.len() + v.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, &v, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3040,7 +3124,7 @@ impl Engine {
         bf_run(&mut v, spec, &mut out, &mut ovf);
         if v != orig {
             self.evict_if_needed(s, &mut g, key.len() + v.len() + ENTRY_OVERHEAD);
-            let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+            let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
                 let r = Wal::encode(Op::Put(key, &v, expire_at));
                 if let Some(w) = &mut g.wal {
                     w.append_encoded(&r)?;
@@ -3210,7 +3294,7 @@ impl Engine {
             &pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect::<Vec<_>>(),
         ));
         self.evict_if_needed(s, &mut g, key.len() + payload.len() + ENTRY_OVERHEAD);
-        let live = g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed);
+        let live = g.wal.is_some() || self.repl_active.load(Ordering::Relaxed);
         let rec = if live {
             let r = Wal::encode(Op::Coll(OP_XADD, key, &payload));
             if let Some(w) = &mut g.wal {
@@ -3338,7 +3422,7 @@ impl Engine {
         let s = self.shard(key);
         s.ops.put.fetch_add(1, Ordering::Relaxed);
         let mut g = s.inner.write();
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_XGROUP, key, payload));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3406,7 +3490,7 @@ impl Engine {
         p.push(mkstream as u8);
         p.extend_from_slice(&start.0.to_le_bytes());
         p.extend_from_slice(&start.1.to_le_bytes());
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_XGROUP, key, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3523,7 +3607,7 @@ impl Engine {
             p.extend_from_slice(&ms.to_le_bytes());
             p.extend_from_slice(&seq.to_le_bytes());
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_XGROUP, key, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3642,7 +3726,7 @@ impl Engine {
             p.extend_from_slice(&ms.to_le_bytes());
             p.extend_from_slice(&seq.to_le_bytes());
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_XGROUP, key, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3724,7 +3808,7 @@ impl Engine {
         p.push(replace as u8);
         p.extend_from_slice(&ttl_ms.to_le_bytes());
         p.extend_from_slice(data);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_RESTORE, key, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3770,7 +3854,7 @@ impl Engine {
         if !replace && g.map.get(dst).is_some() {
             return Ok(false);
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_RESTORE, dst, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3884,7 +3968,7 @@ impl Engine {
         {
             return Ok(false);
         }
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Expire(key, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3920,7 +4004,7 @@ impl Engine {
         let mut p = Vec::with_capacity(16);
         p.extend_from_slice(&ms.to_le_bytes());
         p.extend_from_slice(&seq.to_le_bytes());
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Coll(OP_XSETID, key, &p));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;
@@ -3963,7 +4047,7 @@ impl Engine {
             return Ok(false);
         }
         self.evict_if_needed(s, &mut g, key.len() + b.len() + ENTRY_OVERHEAD);
-        let rec = if g.wal.is_some() || self.has_replicas.load(Ordering::Relaxed) {
+        let rec = if g.wal.is_some() || self.repl_active.load(Ordering::Relaxed) {
             let r = Wal::encode(Op::Put(key, &b, expire_at));
             if let Some(w) = &mut g.wal {
                 w.append_encoded(&r)?;

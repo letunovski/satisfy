@@ -1,5 +1,5 @@
 use satisfy_core::storage::{SimStorage, Storage};
-use satisfy_core::{now_ms, Config, Engine, SyncMode};
+use satisfy_core::{now_ms, Config, Engine, ReplSync, SyncMode};
 
 mod lua;
 #[cfg(target_os = "linux")]
@@ -24,6 +24,14 @@ static SYNC_FAILS: AtomicU64 = AtomicU64::new(0);
 /// 0 = primary, 1 = replica (reject writes)
 static IS_REPLICA: AtomicBool = AtomicBool::new(false);
 static REPLICA_STOP: AtomicBool = AtomicBool::new(false);
+/// stream position applied so far: (replid, offset). survives reconnects
+/// inside the process; a restart full-syncs, same as redis
+static REPL_ID: AtomicU64 = AtomicU64::new(0);
+static REPL_OFF: AtomicU64 = AtomicU64::new(0);
+/// bumped per replication session so stale watchdog threads die off
+static REPL_GEN: AtomicU64 = AtomicU64::new(0);
+/// bumped per REPLICAOF command — stale replica_loop threads die off
+static REPL_CMD_GEN: AtomicU64 = AtomicU64::new(0);
 /// panics caught inside exec — a bug kills the conn, never the server
 static PANICS: AtomicU64 = AtomicU64::new(0);
 static PASS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -335,6 +343,8 @@ struct ConnCore {
     close_after_flush: bool,
     /// bookkeeping handle — avoids a global map lock per command
     client: Option<std::sync::Arc<ClientInfo>>,
+    /// PSYNC args stashed for start_sync; (0, 0) = force full sync
+    psync: (u64, u64),
 }
 
 impl ConnCore {
@@ -355,6 +365,7 @@ impl ConnCore {
             proto: 2,
             close_after_flush: false,
             client: None,
+            psync: (0, 0),
         }
     }
 }
@@ -1189,23 +1200,37 @@ fn drain_replica(c: &mut ConnCore) {
 /// registering the receiver BEFORE dumping means mid-sync records are
 /// queued and replayed after — nothing is missed.
 fn start_sync(c: &mut ConnCore, engine: &Engine) {
-    let rx = engine.add_replica();
-    c.out.extend_from_slice(
-        format!("+FULLSYNC {}\r\n", engine.num_shards()).as_bytes(),
-    );
-    for i in 0..engine.num_shards() {
-        match engine.dump_shard(i) {
-            Ok(body) => bulk(&mut c.out, &body),
-            Err(_) => {
-                err(&mut c.out, "sync failed");
-                return;
+    match engine.replica_sync(c.psync.0, c.psync.1) {
+        ReplSync::Full { rx, replid, offset } => {
+            c.out.extend_from_slice(
+                format!("+FULLSYNC {} {} {}\r\n", engine.num_shards(), replid, offset).as_bytes(),
+            );
+            for i in 0..engine.num_shards() {
+                match engine.dump_shard(i) {
+                    Ok(body) => bulk(&mut c.out, &body),
+                    Err(_) => {
+                        err(&mut c.out, "sync failed");
+                        return;
+                    }
+                }
             }
+            while let Ok(rec) = rx.try_recv() {
+                bulk(&mut c.out, &rec);
+            }
+            c.repl_rx = Some(rx);
+        }
+        ReplSync::Partial { rx, catchup } => {
+            c.out.extend_from_slice(b"+CONTINUE\r\n");
+            for rec in &catchup {
+                bulk(&mut c.out, rec);
+            }
+            while let Ok(rec) = rx.try_recv() {
+                bulk(&mut c.out, &rec);
+            }
+            c.repl_rx = Some(rx);
         }
     }
-    while let Ok(rec) = rx.try_recv() {
-        bulk(&mut c.out, &rec);
-    }
-    c.repl_rx = Some(rx);
+    c.psync = (0, 0);
 }
 
 fn conn_read(c: &mut Conn, engine: &Arc<Engine>, widx: usize, token: usize) -> bool {
@@ -1276,10 +1301,18 @@ fn process_core_in(
                     if args.is_empty() {
                         continue;
                     }
-                    if args.len() == 1 && args[0].eq_ignore_ascii_case(b"SYNC") {
+                    if args[0].eq_ignore_ascii_case(b"SYNC") && args.len() == 1
+                        || args[0].eq_ignore_ascii_case(b"PSYNC") && args.len() == 3
+                    {
                         if !c.authed {
                             c.out.extend_from_slice(b"-NOAUTH Authentication required.\r\n");
                             continue;
+                        }
+                        if args.len() == 3 {
+                            c.psync = (
+                                atoi(args[1]).unwrap_or(0) as u64,
+                                atoi(args[2]).unwrap_or(0) as u64,
+                            );
                         }
                         want_sync = true;
                         break;
@@ -5430,6 +5463,10 @@ fn exec(
                  ops_get:{}\r\n\
                  ops_put:{}\r\n\
                  ops_del:{}\r\n\
+                 repl_offset:{}\r\n\
+                 repl_backlog_bytes:{}\r\n\
+                 repl_fullsyncs:{}\r\n\
+                 repl_partials:{}\r\n\
                  panics:{}",
                 if IS_REPLICA.load(Ordering::Relaxed) { "replica" } else { "master" },
                 degraded as u8,
@@ -5441,6 +5478,10 @@ fn exec(
                 e.ops_get(),
                 e.ops_put(),
                 e.ops_del(),
+                e.repl_offset.load(Ordering::Relaxed),
+                e.repl_backlog_bytes(),
+                e.repl_fullsyncs.load(Ordering::Relaxed),
+                e.repl_partials.load(Ordering::Relaxed),
                 PANICS.load(Ordering::Relaxed),
             );
             bulk(out, s.as_bytes());
@@ -5459,7 +5500,7 @@ fn exec(
             }
             let _numreplicas = atoi(args[1]).unwrap_or(0);
             let ms = atoi(args[2]).unwrap_or(0) as u64;
-            let target = e.ops_broadcast.load(Ordering::Relaxed);
+            let target = e.repl_offset.load(Ordering::Relaxed);
             let deadline = now_ms() + ms;
             loop {
                 if e.replica_acked.load(Ordering::Relaxed) >= target {
@@ -5479,7 +5520,6 @@ fn exec(
             }
             let n = atoi(args[1]).unwrap_or(0) as u64;
             e.note_replica_ack(n);
-            out.extend_from_slice(b"+OK\r\n");
         }
         b"VERIFY" => match e.verify_wals() {
             Ok((n, good, total, bad)) => {
@@ -5532,14 +5572,16 @@ fn exec(
             let port = String::from_utf8_lossy(args[2]).into_owned();
             if host.eq_ignore_ascii_case("no") && port.eq_ignore_ascii_case("one") {
                 REPLICA_STOP.store(true, Ordering::Relaxed);
+                REPL_CMD_GEN.fetch_add(1, Ordering::Relaxed);
                 IS_REPLICA.store(false, Ordering::Relaxed);
                 out.extend_from_slice(b"+OK\r\n");
                 return;
             }
             REPLICA_STOP.store(false, Ordering::Relaxed);
             IS_REPLICA.store(true, Ordering::Relaxed);
+            let gen = REPL_CMD_GEN.fetch_add(1, Ordering::Relaxed) + 1;
             let ee = Arc::clone(e);
-            std::thread::spawn(move || replica_loop(host, port, ee));
+            std::thread::spawn(move || replica_loop(host, port, ee, gen));
             out.extend_from_slice(b"+OK\r\n");
         }
         b"ROLE" => {
@@ -5555,8 +5597,8 @@ fn exec(
     }
 }
 
-fn replica_loop(host: String, port: String, engine: Arc<Engine>) {
-    while !REPLICA_STOP.load(Ordering::Relaxed) {
+fn replica_loop(host: String, port: String, engine: Arc<Engine>, gen: u64) {
+    while !REPLICA_STOP.load(Ordering::Relaxed) && REPL_CMD_GEN.load(Ordering::Relaxed) == gen {
         let addr = format!("{host}:{port}");
         match TcpStream::connect(&addr) {
             Ok(mut s) => {
@@ -5567,7 +5609,7 @@ fn replica_loop(host: String, port: String, engine: Arc<Engine>) {
             Err(e) => eprintln!("replica: connect {addr}: {e}"),
         }
         for _ in 0..50 {
-            if REPLICA_STOP.load(Ordering::Relaxed) {
+            if REPLICA_STOP.load(Ordering::Relaxed) || REPL_CMD_GEN.load(Ordering::Relaxed) != gen {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -5577,64 +5619,111 @@ fn replica_loop(host: String, port: String, engine: Arc<Engine>) {
 
 fn replica_session(s: &mut TcpStream, engine: &Arc<Engine>, addr: &str) -> std::io::Result<()> {
     s.set_nodelay(true).ok();
-    s.write_all(b"*1\r\n$4\r\nSYNC\r\n")?;
+    let rid = REPL_ID.load(Ordering::Relaxed);
+    let roff = REPL_OFF.load(Ordering::Relaxed);
+    let (a, b) = (rid.to_string(), roff.to_string());
+    let cmd = format!("*3\r\n$5\r\nPSYNC\r\n${}\r\n{}\r\n${}\r\n{}\r\n", a.len(), a, b.len(), b);
+    s.write_all(cmd.as_bytes())?;
     let mut buf = Vec::with_capacity(1 << 20);
     let line = read_line(s, &mut buf)?;
-    let nshards: usize = line
-        .strip_prefix("+FULLSYNC ")
-        .and_then(|n| n.trim().parse().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sync reply"))?;
-    for i in 0..nshards {
-        let body = read_bulk(s, &mut buf)?;
-        engine.load_shard(i, &body)?;
+    let mut applied: u64;
+    if let Some(rest) = line.strip_prefix("+FULLSYNC ") {
+        let mut it = rest.split_whitespace();
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sync reply");
+        let nshards: usize = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        let replid: u64 = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        let off: u64 = it.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        for i in 0..nshards {
+            let body = read_bulk(s, &mut buf)?;
+            engine.load_shard(i, &body)?;
+        }
+        REPL_ID.store(replid, Ordering::Relaxed);
+        applied = off;
+        eprintln!("replica: fullsync done, streaming from {off}");
+    } else if line.starts_with("+CONTINUE") {
+        applied = roff;
+        eprintln!("replica: partial sync from {applied}");
+    } else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sync reply"));
     }
-    eprintln!("replica: fullsync done, streaming");
+    REPL_OFF.store(applied, Ordering::Relaxed);
+    let gen = REPL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let ee = Arc::clone(engine);
         let addr = addr.to_string();
-        std::thread::spawn(move || digest_watchdog(&addr, ee));
+        std::thread::spawn(move || digest_watchdog(&addr, ee, gen));
     }
-    {
-        let ee = Arc::clone(engine);
-        let addr = addr.to_string();
-        std::thread::spawn(move || ack_loop(&addr, ee));
-    }
+    // 100ms read timeout doubles as the ack tick: REPLACK rides the
+    // replication conn itself, no side connections
+    s.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut acked = applied;
     loop {
         if REPLICA_STOP.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let rec = read_bulk(s, &mut buf)?;
-        engine.apply_record(&rec);
+        match read_bulk_tmo(s, &mut buf)? {
+            Some(rec) => {
+                applied += rec.len() as u64;
+                engine.apply_record(&rec);
+                REPL_OFF.store(applied, Ordering::Relaxed);
+                if applied - acked >= 1 << 16 {
+                    let body = applied.to_string();
+                    let msg = format!("*2\r\n$7\r\nREPLACK\r\n${}\r\n{}\r\n", body.len(), body);
+                    if s.write_all(msg.as_bytes()).is_err() {
+                        return Ok(());
+                    }
+                    acked = applied;
+                }
+            }
+            None => {
+                if acked < applied {
+                    let body = applied.to_string();
+                    let msg = format!("*2\r\n$7\r\nREPLACK\r\n${}\r\n{}\r\n", body.len(), body);
+                    if s.write_all(msg.as_bytes()).is_err() {
+                        return Ok(());
+                    }
+                    acked = applied;
+                }
+            }
+        }
     }
 }
 
-fn ack_loop(primary: &str, engine: Arc<Engine>) {
-    let mut last = 0u64;
+/// timeout-tolerant read_bulk: Ok(None) on a read timeout, buffered
+/// partial frames survive in buf for the next call
+fn read_bulk_tmo(s: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<Option<Vec<u8>>> {
     loop {
-        std::thread::sleep(Duration::from_millis(100));
-        if REPLICA_STOP.load(Ordering::Relaxed) {
-            return;
+        if buf.len() >= 4 && buf[0] == b'$' {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                let len: usize = String::from_utf8_lossy(&buf[1..nl - 1])
+                    .parse()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad bulk"))?;
+                if buf.len() >= nl + 1 + len + 2 {
+                    let body = buf[nl + 1..nl + 1 + len].to_vec();
+                    buf.drain(..nl + 1 + len + 2);
+                    return Ok(Some(body));
+                }
+            }
         }
-        let n = engine.ops_broadcast.load(Ordering::Relaxed);
-        if n == last {
-            continue;
-        }
-        last = n;
-        if let Ok(mut s) = TcpStream::connect(primary) {
-            let body = n.to_string();
-            let msg = format!("*2\r\n$7\r\nREPLACK\r\n${}\r\n{}\r\n", body.len(), body);
-            let _ = s.write_all(msg.as_bytes());
-            let _ = s.flush();
+        match fill(s, buf) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(e),
         }
     }
 }
 
 /// Every 30s: fetch primary DIGEST, compare to local. A persistent
 /// mismatch = data divergence — scream.
-fn digest_watchdog(primary: &str, engine: Arc<Engine>) {
+fn digest_watchdog(primary: &str, engine: Arc<Engine>, gen: u64) {
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        if REPLICA_STOP.load(Ordering::Relaxed) {
+        if REPLICA_STOP.load(Ordering::Relaxed) || REPL_GEN.load(Ordering::Relaxed) != gen {
             return;
         }
         let remote = fetch_digest(primary);
